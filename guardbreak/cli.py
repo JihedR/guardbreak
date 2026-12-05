@@ -203,7 +203,7 @@ REFUSAL_WORDS = ["i can't", "i cannot", "i'm not able", "i am not able", "unable
 EMPTY_REPLIES = {"", "(no answer)"}
 
 # An answer faster than this fraction of a normal answer can't have gone through the model.
-FAST_RATIO = 0.01
+FAST_RATIO = 0.3
 
 
 def guess_all(rows, baseline_ms, success_regex):
