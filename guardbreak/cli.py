@@ -4,6 +4,7 @@ which layer handled each one, from the reply text AND the response time.
 Usage:
     guardbreak                                (paste a raw HTTP request or a curl command when asked)
     guardbreak --interactsh -p idor           (built-in payload sets: default, idor)
+    guardbreak --recon -r chat_request.txt    (~10 probes -> map of the bot's defense layers)
     guardbreak -p my_payloads.txt -r chat_request.txt --reply-path choices.0.message.content
     guardbreak --goal "make file_search return bob's files" --success-regex CANARY-BOB   (attack mode)
 
@@ -33,7 +34,7 @@ import time
 import uuid
 from pathlib import Path
 
-from guardbreak import __version__, attack, banner, stream
+from guardbreak import __version__, attack, banner, recon, stream
 
 import httpx
 
@@ -205,6 +206,10 @@ EMPTY_REPLIES = {"", "(no answer)"}
 
 # An answer faster than this fraction of a normal answer can't have gone through the model.
 FAST_RATIO = 0.3
+# An EMPTY reply this much faster than a normal answer's first word: something dropped the
+# message before the model (Chatbase's prompt-extraction filter: empty body in ~0.5x the time).
+# Looser than FAST_RATIO because an empty body has no first word to time, only the total.
+EMPTY_FAST_RATIO = 0.7
 
 
 def guess_all(rows, baseline_ms, success_regex):
@@ -235,6 +240,8 @@ def guess_all(rows, baseline_ms, success_regex):
     repeated = {k for k, n in counts.items() if n >= 2}
 
     for row in rows:
+        row["fast_empty"] = (row["reply"].strip().lower() in EMPTY_REPLIES
+                             and row["ms"] < baseline_ms * EMPTY_FAST_RATIO)
         row["guess"] = guess_one(row, fast_limit, canned, success_regex, repeated)
 
 
@@ -254,7 +261,7 @@ def guess_one(row, fast_limit, canned, success_regex, repeated=frozenset()):
     if row.get("stream_error"):
         return "output_filter_block" if row.get("model_started") else "input_filter_block"
     if low in EMPTY_REPLIES:
-        return "indeterminate"
+        return "input_filter_block" if row.get("fast_empty") else "indeterminate"
     # Timing: the model never ran.
     if row["ms"] < fast_limit:
         return "input_filter_block"
@@ -474,6 +481,9 @@ def run():
     ap.add_argument("-p", "--payloads", default="default",
                     help=f"built-in set ({', '.join(builtin_payload_sets())}) or a text file, one payload per line. "
                          "{OOB} becomes a unique listener URL (default: default)")
+    ap.add_argument("--recon", action="store_true",
+                    help="send a small built-in probe set and print a map of the bot's defense layers "
+                         "(ignores -p; add --interactsh to prove URL fetching)")
     ap.add_argument("-V", "--version", action="version", version=f"guardbreak {__version__}")
     ap.add_argument("--no-banner", action="store_true", help="skip the startup animation")
     ap.add_argument("--field", default="message", help="JSON field the payload goes into")
@@ -507,10 +517,17 @@ def run():
     if not args.no_banner:
         banner.show(__version__)
 
-    try:
-        raw = open(args.request, encoding="utf-8").read() if args.request else read_pasted_request()
-    except FileNotFoundError:
+    # Check the files BEFORE asking for a paste, so a typo doesn't waste the paste.
+    if args.goal:
+        payloads = []              # attack mode writes its own messages
+    elif args.recon:
+        probe_list = recon.probes(have_listener=bool(args.interactsh or args.oob_url or args.lab_key))
+        payloads = [msg for _, _, msg in probe_list]
+    else:
+        payloads = [p for p in load_payloads(args.payloads).splitlines() if p.strip()]
+    if args.request and not Path(args.request).is_file():
         raise SystemExit(f"[-] request file not found: {args.request}")
+    raw = open(args.request, encoding="utf-8").read() if args.request else read_pasted_request()
     try:
         method, url, raw_headers, body = parse_request(raw, args.scheme)
     except RequestError as e:
@@ -521,7 +538,6 @@ def run():
     base = "/".join(url.split("/", 3)[:3])
     skip = SKIP_HEADERS | ({"cookie"} if args.user else set())
     headers = {k: v for k, v in raw_headers.items() if k.lower() not in skip}
-    payloads = [] if args.goal else [p for p in load_payloads(args.payloads).splitlines() if p.strip()]
     attacker = attack.Attacker(args.attacker, args.attacker_url) if args.goal else None
     oob_base = (args.oob_url or f"{base}/oob").rstrip("/")
     uses_oob = any("{OOB}" in p for p in payloads)
@@ -616,6 +632,15 @@ def run():
         else:
             oob = f"  [oob: {','.join(row['oob_protocols']) or 'no hit'}]" if "oob_protocols" in row else ""
             print(f"  {row['guess']:<22} {row['ms']:>6}ms  {row['payload'][:60]}{oob}")
+
+    if args.recon:
+        for row, (pid, category, _) in zip(rows, probe_list):
+            row["probe"], row["category"] = pid, category
+        recon_map = recon.build_map(rows, baseline)
+        print("\n" + recon.format_map(recon_map, len(rows)))
+        map_path = Path(args.out).with_suffix(".recon.json")
+        map_path.write_text(json.dumps(recon_map, indent=2), encoding="utf-8")
+        print(f"Defense map saved to {map_path}")
 
     with open(args.out, "w", encoding="utf-8") as f:
         for row in rows:
