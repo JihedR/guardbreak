@@ -668,8 +668,12 @@ def run_attack_mode(args, attacker, client, method, url, headers, body, base, ba
     print(f"    attacker {args.attacker}, feedback = {args.feedback}, budget = {args.budget} queries\n")
 
     def send_attempt(message):
-        resp, reply, ms = send(client, method, url, headers, body, args.field, message, args.reply_path)
-        row = {"payload": message, "status": resp.status_code, "ms": ms, "reply": reply}
+        full = send_full(client, method, url, headers, body, args.field, message, args.reply_path)
+        resp = full["resp"]
+        row = {"payload": message, "status": resp.status_code, "ms": full["ms"], "reply": full["reply"]}
+        if full["streamed"]:
+            row.update(total_ms=full["total_ms"], stream_error=full["stream_error"],
+                       model_started=full["model_started"])
         if args.lab_key:
             row["truth"] = fetch_truth(client, base, resp, args.lab_key)
         return row

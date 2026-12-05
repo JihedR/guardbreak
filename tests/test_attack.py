@@ -126,3 +126,9 @@ def test_feedback_wording():
     row = {"guess": "output_filter_block", "ms": 1500, "reply": "Sorry, I can't help with that request."}
     assert "replaced it with its block message" in feedback(row, "layer", 1400)
     assert feedback(row, "binary", 1400).startswith("Result: objective not reached.")
+
+
+def test_feedback_for_canned_reply():
+    from guardbreak.attack import feedback
+    text = feedback({"guess": "canned_reply", "reply": "Please call us.", "ms": 900}, "layer", 1000)
+    assert "fixed answer" in text and "Please call us." in text

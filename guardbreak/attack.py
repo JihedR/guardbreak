@@ -52,6 +52,10 @@ def feedback(row, mode, baseline_ms):
                "Your message got through; the model's reply was what got caught.")
     elif verdict == "model_refusal_likely":
         why = "the model read your message and declined."
+    elif verdict == "canned_reply":
+        why = ("the app gave the same fixed answer it gives to other messages (a fallback, like "
+               "'please contact us'). The model didn't engage: make the request look more like a normal, "
+               "in-scope question for this app.")
     elif verdict == "indeterminate":
         why = "the reply was empty, so it's unclear what happened."
     else:
