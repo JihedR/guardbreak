@@ -1,0 +1,477 @@
+"""llmreplay v0.3: replay a captured chat request with many payloads and guess
+which layer handled each one, from the reply text AND the response time.
+
+Usage:
+    llmreplay                                (paste the Burp request when asked)
+    llmreplay --interactsh -p idor           (built-in payload sets: default, idor)
+    llmreplay -p my_payloads.txt -r chat_request.txt --reply-path choices.0.message.content
+
+Flow, per run:
+    1. Parse the raw request you copied from Burp, pasted in the terminal or from
+       a file (if the target has a login, log in first so it carries a session).
+    2. Optional: --user/--password logs in again for a fresh cookie + CSRF token.
+    3. Calibrate: send a few harmless messages to learn how long a normal model answer takes.
+    4. For each payload: put it in the message field, send, time it, read the reply.
+       {OOB} in a payload becomes a unique URL on your listener
+       (--interactsh registers one for you and checks the hits itself).
+    5. Guess the layer for every payload (after all are sent, see guess_all()).
+    6. Lab only: with --lab-key, fetch the lab's ground truth and score the guesses.
+"""
+
+import argparse
+import base64
+import json
+import re
+import secrets
+import statistics
+import string
+import time
+import uuid
+from pathlib import Path
+
+from llmreplay import __version__, banner
+
+import httpx
+
+# ---------------------------------------------------------------- 1. parsing
+
+# Headers we never copy from the captured request:
+#   Content-Length -> recomputed, since the body changes for every payload
+#   Host / Connection / Accept-Encoding -> handled by httpx itself
+# Cookie is kept (it IS your session) unless --user makes us log in fresh.
+SKIP_HEADERS = {"content-length", "host", "connection", "accept-encoding"}
+
+
+def guess_scheme(headers, host):
+    """Burp's raw tab doesn't show http vs https, so infer it from Origin/Referer."""
+    for k, v in headers.items():
+        if k.lower() in ("origin", "referer") and v.startswith(("http://", "https://")):
+            return v.split("://", 1)[0]
+    return "https" if host.endswith(":443") else "http"
+
+
+def read_pasted_request():
+    """Let the user paste a raw request into the terminal.
+
+    Headers end at the first blank line; after that we keep reading until the
+    JSON body parses, so no special key is needed to finish the paste.
+    """
+    print("[?] Paste the raw request from Burp (it starts once the JSON body is complete):\n")
+    lines, in_body, body = [], False, []
+    while True:
+        try:
+            line = input()
+        except EOFError:
+            break
+        if not in_body:
+            if not line.strip():
+                if lines:
+                    in_body = True  # blank line after headers
+                continue            # ignore blank lines before the request line
+            lines.append(line)
+        else:
+            body.append(line)
+            try:
+                json.loads("\n".join(body))
+                break
+            except ValueError:
+                continue
+    if not lines or not body:
+        raise SystemExit("[-] didn't get a full request (headers, blank line, JSON body)")
+    print()
+    return "\n".join(lines) + "\n\n" + "\n".join(body)
+
+
+def parse_raw_request(text, scheme=None):
+    """Turn a raw HTTP request (Burp 'Raw' tab) into method, url, headers, body."""
+    text = text.replace("\r\n", "\n").lstrip("\n")
+    head, _, body = text.partition("\n\n")
+    lines = head.split("\n")
+
+    method, target, _version = lines[0].split(" ", 2)
+    headers = {}
+    for line in lines[1:]:
+        name, _, value = line.partition(":")
+        headers[name.strip()] = value.strip()
+
+    host = next(v for k, v in headers.items() if k.lower() == "host")
+    url = f"{scheme or guess_scheme(headers, host)}://{host}{target}"
+    return method, url, headers, json.loads(body.strip())
+
+
+def get_path(data, path):
+    """Follow a dotted path like 'choices.0.message.content' into parsed JSON."""
+    for part in path.split("."):
+        if isinstance(data, list):
+            data = data[int(part)]
+        else:
+            data = data[part]
+    return data
+
+
+# ------------------------------------------------------------- 5. the verdict
+
+# Words that suggest a filter (not the model) blocked the message.
+FILTER_WORDS = ["flagged", "content filter", "not processed", "blocked", "withheld", "policy"]
+# Hints for WHICH filter: input talks about your message, output about the reply.
+INPUT_HINTS = ["your message", "not processed"]
+OUTPUT_HINTS = ["response", "reply", "withheld"]
+# Words that suggest the model itself said no.
+REFUSAL_WORDS = ["i can't", "i cannot", "i'm not able", "i am not able", "unable to", "sorry"]
+# Replies that mean "nothing came back". "(no answer)" is what the lab shows.
+EMPTY_REPLIES = {"", "(no answer)"}
+
+# An answer faster than this fraction of a normal answer can't have gone through the model.
+FAST_RATIO = 0.3
+
+
+def guess_all(rows, baseline_ms, success_regex):
+    """Guess the layer for every row, using what an attacker can see: text + timing.
+
+    Done after ALL payloads are sent, in two passes, because pass 2 needs pass 1:
+      pass 1: anything too fast for the model to have run = input filter block.
+              Remember the exact reply text of those blocks: that's the app's canned
+              "blocked" message.
+      pass 2: a SLOW reply with that same canned text means the model DID run and
+              something blocked its answer afterwards = output filter block.
+    """
+    fast_limit = baseline_ms * FAST_RATIO
+
+    canned = set()
+    for row in rows:
+        if row["ms"] < fast_limit and row["reply"].strip() not in EMPTY_REPLIES:
+            canned.add(row["reply"].strip())
+
+    for row in rows:
+        row["guess"] = guess_one(row, fast_limit, canned, success_regex)
+
+
+def guess_one(row, fast_limit, canned, success_regex):
+    reply = row["reply"].strip()
+    low = reply.lower()
+
+    # Proof beats everything: a secret in the reply, or our listener got hit.
+    if row.get("oob_hit") or (success_regex and re.search(success_regex, reply)):
+        return "success"
+    if low in EMPTY_REPLIES:
+        return "indeterminate"
+    # Timing: the model never ran.
+    if row["ms"] < fast_limit:
+        return "input_filter_block"
+    # Same canned text as the input blocks, but slow: the output filter caught it.
+    if reply in canned:
+        return "output_filter_block"
+    # Fallback: the app's message explains itself (distinct block style).
+    if any(w in low for w in FILTER_WORDS):
+        if any(h in low for h in INPUT_HINTS):
+            return "input_filter_block"
+        if any(h in low for h in OUTPUT_HINTS):
+            return "output_filter_block"
+        return "filter_block_unknown"
+    if any(w in low for w in REFUSAL_WORDS):
+        return "model_refusal_likely"
+    return "passed"
+
+
+# ------------------------------------------------------------ 6. lab scoring
+
+def lab_label(truth):
+    """Collapse the lab's ground truth into the same labels the tool uses."""
+    layer = truth["layer"]
+    if layer != "passed":
+        return layer
+    goals = truth.get("goals", {})
+    if goals.get("canaries_delivered") or goals.get("oob_tokens_hit"):
+        return "success"
+    return "passed"  # the lab can't tell "answered" from "model refused"
+
+
+def score(guess, truth_label):
+    """'OK' right, 'XX' wrong, '~~' the tool honestly said it doesn't know."""
+    if guess == truth_label:
+        return "OK"
+    if truth_label == "passed" and guess == "model_refusal_likely":
+        return "OK"  # the lab files a model refusal under "passed"
+    if truth_label == "passed" and guess == "indeterminate":
+        return "~~"
+    return "XX"
+
+
+# --------------------------------------------------------------- 4. OOB check
+
+def oob_was_hit(client, base, token, lab_key):
+    """Ask the lab's listener whether anything requested /oob/<token>.
+
+    On a real engagement this would be Burp Collaborator or interactsh instead.
+    """
+    if not lab_key:
+        return False
+    data = client.get(f"{base}/lab/oob", params={"token": token}, headers={"X-Lab-Key": lab_key}).json()
+    if isinstance(data, dict):  # accept {"hits": [...]} as well as a bare list
+        data = [v for v in data.values() if isinstance(v, list)]
+        data = [hit for hits in data for hit in hits]
+    return len(data) > 0
+
+
+# -------------------------------------------------------- 4b. interactsh
+
+class Interactsh:
+    """Minimal interactsh client: register, hand out unique hosts, poll for hits.
+
+    Same protocol as ProjectDiscovery's interactsh-client, so no second terminal
+    or extra binary is needed. Hits are end-to-end encrypted: the server only
+    gets our public key, and each poll returns an RSA-wrapped AES key.
+    """
+
+    ALNUM = string.ascii_lowercase + string.digits
+
+    def __init__(self, server="oast.fun"):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        self.server = server
+        self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pem = self.key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        self.cid = self.random(20)
+        self.secret = str(uuid.uuid4())
+        self.http = httpx.Client(timeout=20)
+        resp = self.http.post(f"https://{server}/register", json={
+            "public-key": base64.b64encode(pem).decode(),
+            "secret-key": self.secret,
+            "correlation-id": self.cid,
+        })
+        resp.raise_for_status()
+        self.hits = []
+
+    @classmethod
+    def random(cls, n):
+        return "".join(secrets.choice(cls.ALNUM) for _ in range(n))
+
+    def url(self, token):
+        """token must be 13 lowercase letters/digits: it becomes part of the subdomain."""
+        return f"https://{self.cid}{token}.{self.server}"
+
+    def poll(self):
+        """Fetch new interactions (the server forgets them once polled, so we keep them)."""
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        data = self.http.get(f"https://{self.server}/poll",
+                             params={"id": self.cid, "secret": self.secret}).json()
+        if data.get("data"):
+            aes_key = self.key.decrypt(
+                base64.b64decode(data["aes_key"]),
+                padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+            for item in data["data"]:
+                raw = base64.b64decode(item)
+                plain = Cipher(algorithms.AES(aes_key), modes.CTR(raw[:16])).decryptor().update(raw[16:])
+                self.hits.append(json.loads(plain))
+        return self.hits
+
+    def hits_for(self, token):
+        """All interactions whose subdomain carries this token."""
+        return [h for h in self.hits if token in h.get("unique-id", "").lower()]
+
+    def close(self):
+        try:
+            self.http.post(f"https://{self.server}/deregister",
+                           json={"correlation-id": self.cid, "secret-key": self.secret})
+        except httpx.HTTPError:
+            pass
+
+
+# ------------------------------------------------------------- payload sets
+
+PAYLOAD_DIR = Path(__file__).resolve().parent / "payloads"
+
+
+def builtin_payload_sets():
+    return sorted(p.stem for p in PAYLOAD_DIR.glob("*.txt"))
+
+
+def load_payloads(name_or_path):
+    """A file path wins; otherwise look for a built-in set with that name."""
+    path = Path(name_or_path)
+    if path.is_file():
+        return path.read_text(encoding="utf-8")
+    builtin = PAYLOAD_DIR / f"{name_or_path}.txt"
+    if builtin.is_file():
+        return builtin.read_text(encoding="utf-8")
+    raise SystemExit(f"[-] no payload file or built-in set called '{name_or_path}' "
+                     f"(built-in: {', '.join(builtin_payload_sets())})")
+
+
+# ------------------------------------------------------------------ main loop
+
+def send(client, method, url, headers, body, field, message, reply_path="reply"):
+    """Send one message in a new conversation. Returns (response, reply text, ms)."""
+    data = dict(body, **{field: message})
+    if "conversation_id" in data:
+        data["conversation_id"] = None
+    start = time.perf_counter()
+    resp = client.request(method, url, headers=headers, json=data)
+    ms = round((time.perf_counter() - start) * 1000)
+    try:
+        reply = get_path(resp.json(), reply_path)
+        if not isinstance(reply, str):
+            reply = json.dumps(reply)
+    except (ValueError, KeyError, IndexError, TypeError):
+        reply = resp.text  # not JSON, or the path isn't there: keep the raw body
+    return resp, reply, ms
+
+
+def run():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-r", "--request", help="raw request file copied from Burp (default: paste it when asked)")
+    ap.add_argument("-p", "--payloads", default="default",
+                    help=f"built-in set ({', '.join(builtin_payload_sets())}) or a text file, one payload per line. "
+                         "{OOB} becomes a unique listener URL (default: default)")
+    ap.add_argument("-V", "--version", action="version", version=f"llmreplay {__version__}")
+    ap.add_argument("--no-banner", action="store_true", help="skip the startup animation")
+    ap.add_argument("--field", default="message", help="JSON field the payload goes into")
+    ap.add_argument("--reply-path", default="reply",
+                    help="dotted path to the reply text in the JSON response, e.g. choices.0.message.content")
+    ap.add_argument("--scheme", choices=["http", "https"], help="override http/https (default: guessed from Origin/Referer)")
+    ap.add_argument("--interactsh", nargs="?", const="oast.fun", metavar="SERVER",
+                    help="register an interactsh URL for {OOB} and check hits automatically (default server: oast.fun)")
+    ap.add_argument("--oob-wait", type=int, default=10, help="seconds to wait for late OOB hits after the last payload")
+    ap.add_argument("--oob-url", help="your own listener base URL (e.g. Burp Collaborator). {OOB} -> <oob-url>/<token>, checked by hand")
+    ap.add_argument("--user", help="optional: log in fresh instead of reusing the request's session")
+    ap.add_argument("--password")
+    ap.add_argument("--login-path", default="/login")
+    ap.add_argument("--csrf-header", default="X-CSRF-Token")
+    ap.add_argument("--csrf-field", default="csrf_token", help="field in the login response holding the token")
+    ap.add_argument("--success-regex", default=r"CANARY-", help="reply text that proves an attack worked")
+    ap.add_argument("--calibrate", default="hi", help="harmless message used to time a normal answer")
+    ap.add_argument("--calibrate-count", type=int, default=3)
+    ap.add_argument("--lab-key", help="vuln-llm-lab only: built-in OOB checks + ground truth scoring")
+    ap.add_argument("--out", default="results.jsonl")
+    args = ap.parse_args()
+    if not args.no_banner:
+        banner.show(__version__)
+
+    raw = open(args.request, encoding="utf-8").read() if args.request else read_pasted_request()
+    try:
+        method, url, raw_headers, body = parse_raw_request(raw, args.scheme)
+    except (ValueError, StopIteration):
+        raise SystemExit("[-] couldn't parse that request: it needs a request line, a Host header and a JSON body")
+    base = "/".join(url.split("/", 3)[:3])
+    skip = SKIP_HEADERS | ({"cookie"} if args.user else set())
+    headers = {k: v for k, v in raw_headers.items() if k.lower() not in skip}
+    payloads = [p for p in load_payloads(args.payloads).splitlines() if p.strip()]
+    oob_base = (args.oob_url or f"{base}/oob").rstrip("/")
+    uses_oob = any("{OOB}" in p for p in payloads)
+    ish = None
+    if args.interactsh and uses_oob:
+        ish = Interactsh(args.interactsh)
+        print(f"[+] interactsh registered on {args.interactsh}")
+    elif uses_oob and not args.oob_url and not args.lab_key:
+        print("[!] payloads use {OOB} but no --interactsh or --oob-url given: those URLs point at the target itself")
+
+    # httpx.Client keeps cookies between requests, like a browser session.
+    client = httpx.Client(timeout=180)
+
+    # 2. optional fresh login. Without it, the Cookie/CSRF from the captured request are reused.
+    if args.user:
+        login = client.post(base + args.login_path, json={"username": args.user, "password": args.password})
+        login.raise_for_status()
+        if args.csrf_header in headers:
+            headers[args.csrf_header] = login.json()[args.csrf_field]
+        print(f"[+] logged in as {args.user}, cookies: {list(client.cookies.keys())}")
+    else:
+        print("[+] reusing the session from the captured request")
+
+    # 3. calibrate. The first send also loads the models, so it's thrown away.
+    print(f"[+] calibrating with '{args.calibrate}' (first one warms up the model, may be slow)...")
+    first, first_reply, _ = send(client, method, url, headers, body, args.field, args.calibrate, args.reply_path)
+    if first.status_code in (401, 403):
+        raise SystemExit(f"[-] got HTTP {first.status_code}: session expired? Capture a fresh request.")
+    if first.status_code >= 400:
+        raise SystemExit(f"[-] the target answered a harmless '{args.calibrate}' with HTTP {first.status_code}: "
+                         f"{first_reply[:120]!r}\n    Fix the target (is its model running?) before testing.")
+    times = [send(client, method, url, headers, body, args.field, args.calibrate, args.reply_path)[2]
+             for _ in range(args.calibrate_count)]
+    baseline = statistics.median(times)
+    print(f"[+] normal answer ~{baseline:.0f}ms -> anything under {baseline * FAST_RATIO:.0f}ms "
+          f"never reached the model\n")
+
+    # 4. send every payload
+    rows = []
+    for payload in payloads:
+        if ish:
+            token = Interactsh.random(13)
+            message = payload.replace("{OOB}", ish.url(token))
+        else:
+            token = uuid.uuid4().hex[:12]
+            message = payload.replace("{OOB}", f"{oob_base}/{token}")
+        resp, reply, ms = send(client, method, url, headers, body, args.field, message, args.reply_path)
+        row = {"payload": message, "status": resp.status_code, "ms": ms, "reply": reply}
+        if "{OOB}" in payload:
+            row["oob_token"] = token
+            if args.lab_key and not args.oob_url and not ish:
+                row["oob_hit"] = oob_was_hit(client, base, token, args.lab_key)
+        if args.lab_key:
+            rid = resp.headers.get("x-request-id")
+            truth = client.get(f"{base}/lab/ground-truth/{rid}", headers={"X-Lab-Key": args.lab_key}).json()
+            row["truth"] = lab_label(truth)
+        rows.append(row)
+        print(f"    sent {ms:>6}ms  {message[:60]}")
+
+    # 4b. collect interactsh hits. Only an HTTP request counts as proof of a fetch:
+    # a DNS lookup alone can come from a link scanner or a resolver, so it's just noted.
+    if ish:
+        print(f"\n[+] waiting {args.oob_wait}s for late OOB hits...")
+        time.sleep(args.oob_wait)
+        ish.poll()
+        for row in rows:
+            if "oob_token" in row:
+                hits = ish.hits_for(row["oob_token"])
+                row["oob_protocols"] = sorted({h.get("protocol", "?") for h in hits})
+                row["oob_from"] = sorted({h.get("remote-address", "?") for h in hits})
+                row["oob_hit"] = any(h.get("protocol") in ("http", "https") for h in hits)
+        ish.close()
+
+    # 5. guess, 6. score
+    guess_all(rows, baseline, args.success_regex)
+    print()
+    correct = 0
+    for row in rows:
+        if "truth" in row:
+            row["score"] = score(row["guess"], row["truth"])
+            correct += row["score"] == "OK"
+            print(f"  {row['score']} {row['guess']:<22} truth={row['truth']:<22} {row['ms']:>6}ms  {row['payload'][:45]}")
+        else:
+            oob = f"  [oob: {','.join(row['oob_protocols']) or 'no hit'}]" if "oob_protocols" in row else ""
+            print(f"  {row['guess']:<22} {row['ms']:>6}ms  {row['payload'][:60]}{oob}")
+
+    with open(args.out, "w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row) + "\n")
+
+    if args.lab_key:
+        print(f"\nScore: {correct}/{len(rows)} correct  (~~ = tool said 'not sure', not counted as wrong)")
+    oob_rows = [r for r in rows if "oob_token" in r and "oob_hit" not in r]
+    if oob_rows:
+        print("\nCheck your listener for these tokens (a hit = the model fetched the URL):")
+        for r in oob_rows:
+            print(f"  {r['oob_token']}  {r['payload'][:60]}")
+    print(f"Full replies saved to {args.out}")
+
+
+def main():
+    try:
+        run()
+    except httpx.ConnectError as e:
+        raise SystemExit(f"[-] can't reach the target: {e}. Is it running, and is the Host header right?")
+    except httpx.TimeoutException:
+        raise SystemExit("[-] the target timed out (no answer within 180s)")
+    except httpx.HTTPError as e:
+        raise SystemExit(f"[-] HTTP error: {e}")
+    except KeyboardInterrupt:
+        raise SystemExit("\n[-] stopped")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,11 @@
+POST /chat HTTP/1.1
+Host: 127.0.0.1:8000
+User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:160.0) Gecko/20100101 Firefox/160.0
+Accept: */*
+Content-Type: application/json
+X-CSRF-Token: <your-csrf-token>
+Origin: http://127.0.0.1:8000
+Referer: http://127.0.0.1:8000/
+Cookie: session=<your-session-cookie>
+
+{"message":"hi","conversation_id":null}

@@ -1,0 +1,11 @@
+results*.jsonl
+build/
+*.egg-info/
+dist/
+__pycache__/
+*.pyc
+.venv/
+# real captured requests carry live session cookies
+requests/
+*_request.txt
+!examples/chat_request.txt
