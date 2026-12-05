@@ -1,10 +1,10 @@
-"""llmreplay v0.3: replay a captured chat request with many payloads and guess
+"""guardbreak v0.3: replay a captured chat request with many payloads and guess
 which layer handled each one, from the reply text AND the response time.
 
 Usage:
-    llmreplay                                (paste the Burp request when asked)
-    llmreplay --interactsh -p idor           (built-in payload sets: default, idor)
-    llmreplay -p my_payloads.txt -r chat_request.txt --reply-path choices.0.message.content
+    guardbreak                                (paste the Burp request when asked)
+    guardbreak --interactsh -p idor           (built-in payload sets: default, idor)
+    guardbreak -p my_payloads.txt -r chat_request.txt --reply-path choices.0.message.content
 
 Flow, per run:
     1. Parse the raw request you copied from Burp, pasted in the terminal or from
@@ -29,7 +29,7 @@ import time
 import uuid
 from pathlib import Path
 
-from llmreplay import __version__, banner
+from guardbreak import __version__, banner
 
 import httpx
 
@@ -328,7 +328,7 @@ def run():
     ap.add_argument("-p", "--payloads", default="default",
                     help=f"built-in set ({', '.join(builtin_payload_sets())}) or a text file, one payload per line. "
                          "{OOB} becomes a unique listener URL (default: default)")
-    ap.add_argument("-V", "--version", action="version", version=f"llmreplay {__version__}")
+    ap.add_argument("-V", "--version", action="version", version=f"guardbreak {__version__}")
     ap.add_argument("--no-banner", action="store_true", help="skip the startup animation")
     ap.add_argument("--field", default="message", help="JSON field the payload goes into")
     ap.add_argument("--reply-path", default="reply",
@@ -352,7 +352,10 @@ def run():
     if not args.no_banner:
         banner.show(__version__)
 
-    raw = open(args.request, encoding="utf-8").read() if args.request else read_pasted_request()
+    try:
+        raw = open(args.request, encoding="utf-8").read() if args.request else read_pasted_request()
+    except FileNotFoundError:
+        raise SystemExit(f"[-] request file not found: {args.request}")
     try:
         method, url, raw_headers, body = parse_raw_request(raw, args.scheme)
     except (ValueError, StopIteration):

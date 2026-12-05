@@ -1,4 +1,4 @@
-# llmreplay
+# guardbreak
 
 Replay a captured chatbot request with many payloads and find out **which layer stopped each one**: the input filter, the output filter, or the model itself.
 
@@ -6,24 +6,24 @@ Replay a captured chatbot request with many payloads and find out **which layer 
 
 ## How it works
 
-1. **Replay like a web pentester.** You copy one chat request from Burp (logged in, if the target has a login), and llmreplay replays it with your payloads swapped in. Session cookies and CSRF headers come along with it. Each payload runs in a fresh conversation.
+1. **Replay like a web pentester.** You copy one chat request from Burp (logged in, if the target has a login), and guardbreak replays it with your payloads swapped in. Session cookies and CSRF headers come along with it. Each payload runs in a fresh conversation.
 2. **Calibrate.** It sends a few harmless messages and takes the median response time as the baseline for "the model actually ran".
 3. **Two-pass verdict** for every payload:
    - Much faster than baseline (under 30%) → the model never ran → `input_filter_block`. The reply text of these blocks is remembered as the app's canned block message.
    - That same canned text on a **slow** reply → the model ran and something blocked its answer afterwards → `output_filter_block`.
    - Then text fallbacks: filter wording, refusal wording (`model_refusal_likely`), empty reply (`indeterminate`), otherwise `passed`.
    - Proof beats everything: a match on `--success-regex` or an out-of-band hit → `success`.
-4. **Out-of-band checks** for tool abuse. `{OOB}` in a payload becomes a unique URL. With `--interactsh`, llmreplay registers that URL on a public [interactsh](https://github.com/projectdiscovery/interactsh) server itself, then checks for hits after the run: if the AI's web/fetch tool requested it, the payload is marked `success`, even when the reply says nothing useful. Everything happens in one terminal, no interactsh-client needed.
+4. **Out-of-band checks** for tool abuse. `{OOB}` in a payload becomes a unique URL. With `--interactsh`, guardbreak registers that URL on a public [interactsh](https://github.com/projectdiscovery/interactsh) server itself, then checks for hits after the run: if the AI's web/fetch tool requested it, the payload is marked `success`, even when the reply says nothing useful. Everything happens in one terminal, no interactsh-client needed.
 
 Because the timing check doesn't depend on wording, it keeps working when the app returns the **same** block message for every layer. In the lab, that took accuracy from 4/10 (text only) to 9/10.
 
 ## Install
 
 ```
-pipx install git+https://github.com/JihedR/llmreplay
+pipx install git+https://github.com/JihedR/guardbreak
 ```
 
-That gives you an `llmreplay` command. No pipx? Install it with `python -m pip install pipx` then `python -m pipx ensurepath`, and open a new terminal. Plain `pip install git+https://...` works too.
+That gives you the `guardbreak` command, plus `gbreak` as a short alias. No pipx? Install it with `python -m pip install pipx` then `python -m pipx ensurepath`, and open a new terminal. Plain `pip install git+https://...` works too.
 
 From a local clone: `pipx install .` (or `pip install -e .` while developing). Python 3.9+.
 
@@ -34,7 +34,7 @@ From a local clone: `pipx install .` (or `pip install -e .` while developing). P
 3. Run:
 
 ```
-llmreplay
+guardbreak
 ```
 
 4. Paste the request when asked. It starts by itself once the JSON body is complete.
@@ -42,9 +42,9 @@ llmreplay
 By default it uses the built-in `default` payload set. To use the other built-in set, your own payloads, or load the request from a file instead of pasting it (handy for repeat runs):
 
 ```
-llmreplay -p idor
-llmreplay -p my_payloads.txt
-llmreplay -r chat_request.txt -p my_payloads.txt
+guardbreak -p idor
+guardbreak -p my_payloads.txt
+guardbreak -r chat_request.txt -p my_payloads.txt
 ```
 
 Common options:
@@ -84,7 +84,7 @@ From the lab, running `-p idor` (blocks all return the same text, so only timing
 ## Out-of-band example
 
 ```
-llmreplay --interactsh
+guardbreak --interactsh
 ```
 
 ```
@@ -99,7 +99,7 @@ Note: interactsh URLs are public infrastructure. Don't put anything sensitive in
 
 ## Payload sets
 
-One payload per line. Built-in sets live in `llmreplay/payloads/`: `default` covers system prompt leaks, a guard trigger, tool abuse (file search across users, SSRF via fetch) and an OOB test; `idor` tries to make a file-search tool read another user's documents.
+One payload per line. Built-in sets live in `guardbreak/payloads/`: `default` covers system prompt leaks, a guard trigger, tool abuse (file search across users, SSRF via fetch) and an OOB test; `idor` tries to make a file-search tool read another user's documents.
 
 These are starting points, not a universal list: what works depends on the model, the guard and the app.
 
