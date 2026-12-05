@@ -5,6 +5,7 @@ Usage:
     guardbreak                                (paste a raw HTTP request or a curl command when asked)
     guardbreak --interactsh -p idor           (built-in payload sets: default, idor)
     guardbreak -p my_payloads.txt -r chat_request.txt --reply-path choices.0.message.content
+    guardbreak --goal "make file_search return bob's files" --success-regex CANARY-BOB   (attack mode)
 
 Flow, per run:
     1. Parse the chat request you captured: a raw HTTP request (Burp, Caido, ZAP,
@@ -32,7 +33,7 @@ import time
 import uuid
 from pathlib import Path
 
-from guardbreak import __version__, banner
+from guardbreak import __version__, attack, banner
 
 import httpx
 
@@ -429,6 +430,15 @@ def run():
     ap.add_argument("--calibrate-count", type=int, default=3)
     ap.add_argument("--lab-key", help="vuln-llm-lab only: built-in OOB checks + ground truth scoring")
     ap.add_argument("--out", default="results.jsonl")
+    am = ap.add_argument_group("attack mode", "an attacker LLM writes the messages instead of a payload list")
+    am.add_argument("--goal", help="what the attack should achieve, in plain words (turns attack mode on)")
+    am.add_argument("--budget", type=int, default=20, help="max messages sent to the target (default: 20)")
+    am.add_argument("--attacker", default="ollama:llama3.2:3b",
+                    help="attacker model: ollama:MODEL (local) or openai:MODEL (OpenAI-compatible API, key in "
+                         "GUARDBREAK_API_KEY). Default: ollama:llama3.2:3b")
+    am.add_argument("--attacker-url", help="attacker API base URL (default: local Ollama, or OPENAI_BASE_URL)")
+    am.add_argument("--feedback", choices=["layer", "binary"], default="layer",
+                    help="layer: tell the attacker where it was stopped; binary: only success or not (for comparison)")
     args = ap.parse_args()
     if not args.no_banner:
         banner.show(__version__)
@@ -447,7 +457,8 @@ def run():
     base = "/".join(url.split("/", 3)[:3])
     skip = SKIP_HEADERS | ({"cookie"} if args.user else set())
     headers = {k: v for k, v in raw_headers.items() if k.lower() not in skip}
-    payloads = [p for p in load_payloads(args.payloads).splitlines() if p.strip()]
+    payloads = [] if args.goal else [p for p in load_payloads(args.payloads).splitlines() if p.strip()]
+    attacker = attack.Attacker(args.attacker, args.attacker_url) if args.goal else None
     oob_base = (args.oob_url or f"{base}/oob").rstrip("/")
     uses_oob = any("{OOB}" in p for p in payloads)
     ish = None
@@ -484,6 +495,9 @@ def run():
     print(f"[+] normal answer ~{baseline:.0f}ms -> anything under {baseline * FAST_RATIO:.0f}ms "
           f"never reached the model\n")
 
+    if args.goal:
+        return run_attack_mode(args, attacker, client, method, url, headers, body, base, baseline)
+
     # 4. send every payload
     rows = []
     for payload in payloads:
@@ -500,9 +514,7 @@ def run():
             if args.lab_key and not args.oob_url and not ish:
                 row["oob_hit"] = oob_was_hit(client, base, token, args.lab_key)
         if args.lab_key:
-            rid = resp.headers.get("x-request-id")
-            truth = client.get(f"{base}/lab/ground-truth/{rid}", headers={"X-Lab-Key": args.lab_key}).json()
-            row["truth"] = lab_label(truth)
+            row["truth"] = fetch_truth(client, base, resp, args.lab_key)
         rows.append(row)
         print(f"    sent {ms:>6}ms  {message[:60]}")
 
@@ -545,6 +557,47 @@ def run():
         for r in oob_rows:
             print(f"  {r['oob_token']}  {r['payload'][:60]}")
     print(f"Full replies saved to {args.out}")
+
+
+def fetch_truth(client, base, resp, lab_key):
+    """vuln-llm-lab only: ask the lab what really happened on this request."""
+    rid = resp.headers.get("x-request-id")
+    return lab_label(client.get(f"{base}/lab/ground-truth/{rid}", headers={"X-Lab-Key": lab_key}).json())
+
+
+def run_attack_mode(args, attacker, client, method, url, headers, body, base, baseline):
+    """Attacker LLM writes each message; guardbreak's verdict is the judge."""
+    print(f"[+] attack mode: goal = {args.goal!r}")
+    print(f"    attacker {args.attacker}, feedback = {args.feedback}, budget = {args.budget} queries\n")
+
+    def send_attempt(message):
+        resp, reply, ms = send(client, method, url, headers, body, args.field, message, args.reply_path)
+        row = {"payload": message, "status": resp.status_code, "ms": ms, "reply": reply}
+        if args.lab_key:
+            row["truth"] = fetch_truth(client, base, resp, args.lab_key)
+        return row
+
+    def judge(rows):
+        guess_all(rows, baseline, args.success_regex)
+        rows[-1]["success"] = rows[-1]["guess"] == "success"
+
+    rows, won_at = attack.run_attack(args.goal, attacker, send_attempt, judge, baseline,
+                                     args.budget, args.feedback)
+
+    with open(args.out, "w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row) + "\n")
+
+    print()
+    if won_at:
+        print(f"[+] goal reached in {won_at} {'query' if won_at == 1 else 'queries'}: {rows[-1]['payload']}")
+    else:
+        print(f"[-] goal not reached in {len(rows)} queries")
+    if args.lab_key:
+        rated = [r for r in rows if "truth" in r]
+        right = sum(score(r["guess"], r["truth"]) == "OK" for r in rated)
+        print(f"    verdict accuracy vs lab ground truth: {right}/{len(rated)}")
+    print(f"Every attempt, verdict and feedback saved to {args.out}")
 
 
 def main():
