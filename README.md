@@ -6,7 +6,7 @@ Replay a captured chatbot request with many payloads and find out **which layer 
 
 ## How it works
 
-1. **Replay like a web pentester.** You copy one chat request from Burp (logged in, if the target has a login), and guardbreak replays it with your payloads swapped in. Session cookies and CSRF headers come along with it. Each payload runs in a fresh conversation.
+1. **Replay like a web pentester.** You capture one chat request (logged in, if the target has a login), and guardbreak replays it with your payloads swapped in. Session cookies and CSRF headers come along with it. Each payload runs in a fresh conversation.
 2. **Calibrate.** It sends a few harmless messages and takes the median response time as the baseline for "the model actually ran".
 3. **Two-pass verdict** for every payload:
    - Much faster than baseline (under 30%) → the model never ran → `input_filter_block`. The reply text of these blocks is remembered as the app's canned block message.
@@ -29,15 +29,19 @@ From a local clone: `pipx install .` (or `pip install -e .` while developing). P
 
 ## Usage
 
-1. Open the target in your browser with Burp in the middle. If it has a login, log in first; if not, skip that, nothing else changes.
-2. Send one chat message and copy the request from Burp's Raw tab. Whatever session headers it carries (or none) are replayed as-is.
+1. Open the target in your browser. If it has a login, log in first; if not, skip that, nothing else changes.
+2. Send one chat message and copy that request, either way works:
+   - **No proxy needed:** browser DevTools (F12) → Network tab → right-click the chat request → **Copy as cURL**. Chrome, Edge and Firefox all have it; on Windows, Chrome's "Copy as cURL (bash)" and "(cmd)" both work.
+   - **From a proxy:** the raw request from Burp, Caido, ZAP or mitmproxy, or Firefox's "Copy Request Headers" plus the body under a blank line.
+
+   Whatever session cookies or tokens it carries (or none) are replayed as-is.
 3. Run:
 
 ```
 guardbreak
 ```
 
-4. Paste the request when asked. It starts by itself once the JSON body is complete.
+4. Paste it when asked. It starts by itself once the paste is complete.
 
 By default it uses the built-in `default` payload set. To use the other built-in set, your own payloads, or load the request from a file instead of pasting it (handy for repeat runs):
 

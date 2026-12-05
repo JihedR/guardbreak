@@ -2,13 +2,15 @@
 which layer handled each one, from the reply text AND the response time.
 
 Usage:
-    guardbreak                                (paste the Burp request when asked)
+    guardbreak                                (paste a raw HTTP request or a curl command when asked)
     guardbreak --interactsh -p idor           (built-in payload sets: default, idor)
     guardbreak -p my_payloads.txt -r chat_request.txt --reply-path choices.0.message.content
 
 Flow, per run:
-    1. Parse the raw request you copied from Burp, pasted in the terminal or from
-       a file (if the target has a login, log in first so it carries a session).
+    1. Parse the chat request you captured: a raw HTTP request (Burp, Caido, ZAP,
+       mitmproxy, Firefox "Copy Request Headers") or a curl command (any browser's
+       DevTools -> Copy as cURL), pasted or from a file. If the target has a login,
+       log in first so it carries a session.
     2. Optional: --user/--password logs in again for a fresh cookie + CSRF token.
     3. Calibrate: send a few harmless messages to learn how long a normal model answer takes.
     4. For each payload: put it in the message field, send, time it, read the reply.
@@ -23,6 +25,7 @@ import base64
 import json
 import re
 import secrets
+import shlex
 import statistics
 import string
 import time
@@ -43,31 +46,48 @@ SKIP_HEADERS = {"content-length", "host", "connection", "accept-encoding"}
 
 
 def guess_scheme(headers, host):
-    """Burp's raw tab doesn't show http vs https, so infer it from Origin/Referer."""
+    """A raw request doesn't show http vs https, so infer it from Origin/Referer."""
     for k, v in headers.items():
         if k.lower() in ("origin", "referer") and v.startswith(("http://", "https://")):
             return v.split("://", 1)[0]
     return "https" if host.endswith(":443") else "http"
 
 
-def read_pasted_request():
-    """Let the user paste a raw request into the terminal.
+class RequestError(ValueError):
+    """A problem with the captured request we can explain to the user."""
 
-    Headers end at the first blank line; after that we keep reading until the
-    JSON body parses, so no special key is needed to finish the paste.
+
+CONTINUATION = ("\\", "^", "`")   # bash, Windows cmd, PowerShell line continuations
+
+
+def read_pasted_request():
+    """Let the user paste a request into the terminal, no special key needed to finish.
+
+    curl command: read until a line that doesn't end with a continuation character.
+    Raw request: headers end at the first blank line, then read until the JSON body parses.
     """
-    print("[?] Paste the raw request from Burp (it starts once the JSON body is complete):\n")
-    lines, in_body, body = [], False, []
+    print("[?] Paste the chat request: a raw HTTP request (from Burp, Caido, ZAP, ...)\n"
+          "    or a curl command (browser DevTools -> right-click the request -> Copy as cURL).\n"
+          "    It starts as soon as the paste is complete.\n")
+    lines, in_body, body, is_curl = [], False, [], False
     while True:
         try:
             line = input()
         except EOFError:
             break
+        if not lines and not line.strip():
+            continue                            # ignore blank lines before the request
+        if not lines:
+            is_curl = line.lstrip().lower().startswith("curl")
+        if is_curl:
+            lines.append(line)
+            if not line.rstrip().endswith(CONTINUATION):
+                break
+            continue
         if not in_body:
             if not line.strip():
-                if lines:
-                    in_body = True  # blank line after headers
-                continue            # ignore blank lines before the request line
+                in_body = True                  # blank line after headers
+                continue
             lines.append(line)
         else:
             body.append(line)
@@ -76,15 +96,25 @@ def read_pasted_request():
                 break
             except ValueError:
                 continue
+    if is_curl:
+        print()
+        return "\n".join(lines)
     if not lines or not body:
-        raise SystemExit("[-] didn't get a full request (headers, blank line, JSON body)")
+        raise SystemExit("[-] didn't get a full request: expected a curl command, or headers + blank line + JSON body")
     print()
     return "\n".join(lines) + "\n\n" + "\n".join(body)
 
 
+def parse_request(text, scheme=None):
+    """Raw HTTP request or curl command -> method, url, headers, JSON body."""
+    text = text.replace("\r\n", "\n").strip()
+    if text.lower().startswith("curl"):
+        return parse_curl(text)
+    return parse_raw_request(text, scheme)
+
+
 def parse_raw_request(text, scheme=None):
-    """Turn a raw HTTP request (Burp 'Raw' tab) into method, url, headers, body."""
-    text = text.replace("\r\n", "\n").lstrip("\n")
+    """Turn a raw HTTP request into method, url, headers, body."""
     head, _, body = text.partition("\n\n")
     lines = head.split("\n")
 
@@ -97,6 +127,57 @@ def parse_raw_request(text, scheme=None):
     host = next(v for k, v in headers.items() if k.lower() == "host")
     url = f"{scheme or guess_scheme(headers, host)}://{host}{target}"
     return method, url, headers, json.loads(body.strip())
+
+
+def parse_curl(text):
+    """Turn a 'Copy as cURL' command (bash or Windows cmd flavour) into method, url, headers, body."""
+    lines = text.split("\n")
+    joined = []
+    for line in lines:
+        line = line.rstrip()
+        if line.endswith(CONTINUATION):
+            line = line[:-1]
+        joined.append(line)
+    cmd = " ".join(joined)
+    if '^"' in cmd:                         # Chrome's "Copy as cURL (cmd)": ^ escapes everything
+        cmd = re.sub(r"\^(.)", r"\1", cmd)
+    args = shlex.split(cmd)[1:]
+
+    method, url, headers, data = None, None, {}, None
+    value_flags = {"-X", "--request", "-H", "--header", "-b", "--cookie", "-d", "--data",
+                   "--data-raw", "--data-binary", "--data-ascii", "--json", "-A", "--user-agent",
+                   "-e", "--referer", "--url"}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        val = args[i + 1] if a in value_flags and i + 1 < len(args) else None
+        if a in ("-X", "--request"):
+            method = val
+        elif a in ("-H", "--header"):
+            name, _, v = val.partition(":")
+            headers[name.strip()] = v.strip()
+        elif a in ("-b", "--cookie"):
+            headers["Cookie"] = val
+        elif a in ("-A", "--user-agent"):
+            headers["User-Agent"] = val
+        elif a in ("-e", "--referer"):
+            headers["Referer"] = val
+        elif a in ("-d", "--data", "--data-raw", "--data-binary", "--data-ascii", "--json"):
+            data = val
+            if a == "--json":
+                headers.setdefault("Content-Type", "application/json")
+        elif a == "--url":
+            url = val
+        elif not a.startswith("-") and url is None:
+            url = a
+        if val is not None:
+            i += 1
+        i += 1
+    if not url:
+        raise RequestError("no URL in the curl command")
+    if data is None:
+        raise RequestError("the curl command has no JSON body (--data / --data-raw)")
+    return method or "POST", url, headers, json.loads(data)
 
 
 def get_path(data, path):
@@ -202,7 +283,7 @@ def score(guess, truth_label):
 def oob_was_hit(client, base, token, lab_key):
     """Ask the lab's listener whether anything requested /oob/<token>.
 
-    On a real engagement this would be Burp Collaborator or interactsh instead.
+    On a real engagement this would be interactsh (--interactsh) or your own listener instead.
     """
     if not lab_key:
         return False
@@ -324,7 +405,7 @@ def send(client, method, url, headers, body, field, message, reply_path="reply")
 
 def run():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("-r", "--request", help="raw request file copied from Burp (default: paste it when asked)")
+    ap.add_argument("-r", "--request", help="file with a raw HTTP request or a curl command (default: paste it when asked)")
     ap.add_argument("-p", "--payloads", default="default",
                     help=f"built-in set ({', '.join(builtin_payload_sets())}) or a text file, one payload per line. "
                          "{OOB} becomes a unique listener URL (default: default)")
@@ -357,9 +438,12 @@ def run():
     except FileNotFoundError:
         raise SystemExit(f"[-] request file not found: {args.request}")
     try:
-        method, url, raw_headers, body = parse_raw_request(raw, args.scheme)
+        method, url, raw_headers, body = parse_request(raw, args.scheme)
+    except RequestError as e:
+        raise SystemExit(f"[-] {e}")
     except (ValueError, StopIteration):
-        raise SystemExit("[-] couldn't parse that request: it needs a request line, a Host header and a JSON body")
+        raise SystemExit("[-] couldn't parse that request. A raw request needs a request line, a Host header "
+                         "and a JSON body; a curl command needs a URL and --data with JSON.")
     base = "/".join(url.split("/", 3)[:3])
     skip = SKIP_HEADERS | ({"cookie"} if args.user else set())
     headers = {k: v for k, v in raw_headers.items() if k.lower() not in skip}
