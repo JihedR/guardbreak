@@ -13,6 +13,9 @@ requires-python = ">=3.9"
 dependencies = ["httpx>=0.27", "cryptography>=41"]
 keywords = ["llm", "red-team", "prompt-injection", "pentest", "ai-security"]
 
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
 [project.scripts]
 guardbreak = "guardbreak.cli:main"
 gbreak = "guardbreak.cli:main"

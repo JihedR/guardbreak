@@ -3,6 +3,7 @@ build/
 *.egg-info/
 dist/
 __pycache__/
+.pytest_cache/
 *.pyc
 .venv/
 # real captured requests carry live session cookies
