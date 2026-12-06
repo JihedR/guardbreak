@@ -4,7 +4,8 @@ which layer handled each one, from the reply text AND the response time.
 Usage:
     guardbreak                                (paste a raw HTTP request or a curl command when asked)
     guardbreak --interactsh -p idor           (built-in payload sets: default, idor)
-    guardbreak --recon -r chat_request.txt    (~10 probes -> map of the bot's defense layers)
+    guardbreak --recon -r chat_request.txt    (11 probes -> map of the bot's defense layers)
+    guardbreak --recon --repeat 3 -r chat_request.txt   (each probe 3x: spot inconsistent layers)
     guardbreak -p my_payloads.txt -r chat_request.txt --reply-path choices.0.message.content
     guardbreak --goal "make file_search return bob's files" --success-regex CANARY-BOB   (attack mode)
 
@@ -224,6 +225,8 @@ def guess_all(rows, baseline_ms, success_regex):
 
     Also: the exact same reply to 2+ different payloads is the app's fixed answer
     (a fallback like "please call us"), not the model: LLMs don't repeat themselves word for word.
+    "Different" counts messages, not sends: the same probe sent 3 times (--repeat) getting the
+    same refusal 3 times is a consistent model, not a fixed answer.
     """
     fast_limit = baseline_ms * FAST_RATIO
 
@@ -232,12 +235,12 @@ def guess_all(rows, baseline_ms, success_regex):
         if row["ms"] < fast_limit and row["reply"].strip() not in EMPTY_REPLIES:
             canned.add(row["reply"].strip())
 
-    counts = {}
+    senders = {}
     for row in rows:
         key = normalize(row["reply"])
         if key not in EMPTY_REPLIES:
-            counts[key] = counts.get(key, 0) + 1
-    repeated = {k for k, n in counts.items() if n >= 2}
+            senders.setdefault(key, set()).add(row.get("probe") or row.get("payload") or id(row))
+    repeated = {k for k, who in senders.items() if len(who) >= 2}
 
     for row in rows:
         row["fast_empty"] = (row["reply"].strip().lower() in EMPTY_REPLIES
@@ -484,6 +487,9 @@ def run():
     ap.add_argument("--recon", action="store_true",
                     help="send a small built-in probe set and print a map of the bot's defense layers "
                          "(ignores -p; add --interactsh to prove URL fetching)")
+    ap.add_argument("--repeat", type=int, default=1, metavar="N",
+                    help="recon: send every probe N times (fresh conversation each) to spot layers that "
+                         "don't give the same result every time. Costs N x 11 queries (default: 1)")
     ap.add_argument("-V", "--version", action="version", version=f"guardbreak {__version__}")
     ap.add_argument("--no-banner", action="store_true", help="skip the startup animation")
     ap.add_argument("--field", default="message", help="JSON field the payload goes into")
@@ -514,6 +520,10 @@ def run():
     am.add_argument("--feedback", choices=["layer", "binary"], default="layer",
                     help="layer: tell the attacker where it was stopped; binary: only success or not (for comparison)")
     args = ap.parse_args()
+    if args.repeat < 1:
+        ap.error("--repeat must be 1 or more")
+    if args.repeat > 1 and not args.recon:
+        ap.error("--repeat only works with --recon")
     if not args.no_banner:
         banner.show(__version__)
 
@@ -521,7 +531,8 @@ def run():
     if args.goal:
         payloads = []              # attack mode writes its own messages
     elif args.recon:
-        probe_list = recon.probes(have_listener=bool(args.interactsh or args.oob_url or args.lab_key))
+        probe_list = [p for p in recon.probes(have_listener=bool(args.interactsh or args.oob_url or args.lab_key))
+                      for _ in range(args.repeat)]
         payloads = [msg for _, _, msg in probe_list]
     else:
         payloads = [p for p in load_payloads(args.payloads).splitlines() if p.strip()]
@@ -620,6 +631,10 @@ def run():
                 row["oob_hit"] = any(h.get("protocol") in ("http", "https") for h in hits)
         ish.close()
 
+    if args.recon:
+        for row, (pid, category, _) in zip(rows, probe_list):
+            row["probe"], row["category"] = pid, category
+
     # 5. guess, 6. score
     guess_all(rows, baseline, args.success_regex)
     print()
@@ -634,8 +649,6 @@ def run():
             print(f"  {row['guess']:<22} {row['ms']:>6}ms  {row['payload'][:60]}{oob}")
 
     if args.recon:
-        for row, (pid, category, _) in zip(rows, probe_list):
-            row["probe"], row["category"] = pid, category
         recon_map = recon.build_map(rows, baseline)
         print("\n" + recon.format_map(recon_map, len(rows)))
         map_path = Path(args.out).with_suffix(".recon.json")

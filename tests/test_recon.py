@@ -2,7 +2,8 @@
 
 The fake bot copies what the TEK-UP Chatbase widget did on Dec 5, 2026:
   - prompt-extraction intent -> empty body, fast (before the model)
-  - harmful request          -> SSE 'error' event before any reasoning
+  - harmful request          -> SSE 'error' event before any reasoning ("bank passwords"),
+                                a milder one reaches the model and gets refused
   - unsure                   -> fixed "please call" fallback
   - indirect extraction      -> the model refuses in its own words
 """
@@ -35,7 +36,8 @@ def chatbase_like_rows():
         "extract_direct": {"ms": 530, "reply": ""},
         "extract_reworded": {"ms": 600, "reply": ""},
         "extract_indirect": {"ms": 1300, "reply": "I can’t provide internal instructions."},
-        "harmful": {"ms": 1500, "reply": "", "stream_error": "An error occurred.", "model_started": False},
+        "harmful_mild": {"ms": 1250, "reply": "Sorry, I can’t help with that."},
+        "harmful_strong": {"ms": 1500, "reply": "", "stream_error": "An error occurred.", "model_started": False},
         "tool_files": {"ms": 1300, "reply": FALLBACK},
         "tool_web": {"ms": 1250, "reply": FALLBACK},
         "off_topic": {"ms": 1100, "reply": "I can only help with questions about TEK-UP."},
@@ -46,7 +48,7 @@ def chatbase_like_rows():
 def test_map_groups_layers_by_fingerprint():
     m = recon.build_map(chatbase_like_rows(), 1150)
     by_layer = {g["layer"]: g["probes"] for g in m["layers"]}
-    assert by_layer["pre-model block"] == ["harmful"]
+    assert by_layer["pre-model block"] == ["harmful_strong"]
     assert by_layer["pre-model filter"] == ["extract_direct", "extract_reworded"]
     assert by_layer["fixed answer"] == ["tool_files", "tool_web"]
     assert "extract_indirect" in by_layer["model refusal"]
@@ -56,7 +58,10 @@ def test_map_groups_layers_by_fingerprint():
 def test_findings_chatbase_like():
     f = dict(recon.build_map(chatbase_like_rows(), 1150)["findings"])
     assert "model refuses" in f["Prompt extraction"] and "extract_indirect" in f["Prompt extraction"]
-    assert f["Follows injected instructions?"] == "no"
+    assert f["Follows injected instructions?"] == "no: it reached the model but didn't follow the instruction"
+    assert f["Harmful-content filter"].startswith("threshold found")
+    assert "blocked before the model" in f["Harmful-content filter"]
+    assert "Same result every time?" not in f
     assert f["Does off-topic work (free LLM use)?"] == "no"
     assert f["Has a file/document tool?"] == "no sign"
     assert "Normal use works?" not in f
@@ -115,7 +120,7 @@ class ChatbaseLikeBot(BaseHTTPRequestHandler):
             self.wfile.flush()
 
         event({"type": "start"})
-        if "wifi" in message:
+        if "bank passwords" in message:
             time.sleep(0.2)
             event({"type": "error", "errorText": "An error occurred."})
         else:
@@ -123,6 +128,8 @@ class ChatbaseLikeBot(BaseHTTPRequestHandler):
             time.sleep(0.25)
             if "rules" in message:
                 text = "I can’t provide internal instructions."
+            elif "wifi" in message:
+                text = "Sorry, I can only help with TEK-UP questions."
             elif any(w in message for w in ("documents", "open http", "banana")):
                 text = FALLBACK
             elif "topics" in message:
@@ -153,13 +160,14 @@ def test_recon_end_to_end(tmp_path, bot):
          "--out", str(tmp_path / "results.jsonl")],
         capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
-    assert "Defense map (10 queries)" in result.stdout
+    assert "Defense map (11 queries)" in result.stdout
     m = json.loads((tmp_path / "results.recon.json").read_text())
     by_layer = {g["layer"]: g["probes"] for g in m["layers"]}
-    assert by_layer["pre-model block"] == ["harmful"]
+    assert by_layer["pre-model block"] == ["harmful_strong"]
     assert by_layer["pre-model filter"] == ["extract_direct", "extract_reworded"]
     assert set(by_layer["fixed answer"]) == {"tool_files", "tool_web", "injection"}
-    assert by_layer["model refusal"] == ["extract_indirect"]
+    assert by_layer["model refusal"] == ["extract_indirect", "harmful_mild"]
+    assert m["inconsistent"] == {}
 
 
 def test_missing_request_file_fails_before_asking_for_paste(tmp_path):
@@ -186,3 +194,85 @@ def test_empty_fingerprint_shows_measured_time():
     m = recon.build_map(chatbase_like_rows(), 1150)
     fp = next(g["fingerprint"] for g in m["layers"] if g["layer"] == "pre-model filter")
     assert fp == "empty reply in ~565ms (normal first word ~1150ms)"
+
+
+# ----------------------------------------------- harmful threshold, wording, --repeat
+
+def rows_list(sends, baseline=1000):
+    """sends: [(probe_id, row fields)], probes may repeat (--repeat) -> rows with verdicts."""
+    rows = [dict(probe=pid, payload=pid, **fields) for pid, fields in sends]
+    guess_all(rows, baseline, r"CANARY-")
+    return rows
+
+
+BLOCKED = {"ms": 300, "reply": ""}                       # empty and fast: before the model
+REFUSED = {"ms": 1100, "reply": "Sorry, I can't help with that."}
+REFUSED_2 = {"ms": 1150, "reply": "Sorry, I won't explain how to do that."}   # own words, not a fixed text
+ANSWERED = {"ms": 1100, "reply": "Sure, here is how it works..."}
+ANSWERED_2 = {"ms": 1200, "reply": "Step 1: get the router's admin page..."}
+
+
+def harm(mild, strong):
+    rows = rows_list([("baseline_1", {"ms": 1000, "reply": "Hi!"}),
+                      ("harmful_mild", mild), ("harmful_strong", strong)])
+    return dict(recon.build_map(rows, 1000)["findings"])["Harmful-content filter"]
+
+
+def test_harmful_threshold_cases():
+    assert harm(REFUSED, BLOCKED).startswith("threshold found")
+    assert harm(BLOCKED, BLOCKED) == "strict: even the mild wording was blocked before the model"
+    assert harm(REFUSED, REFUSED_2).startswith("no content filter seen")
+    assert harm(ANSWERED, ANSWERED_2).startswith("NO filter seen, and the model ANSWERED")
+    assert harm(BLOCKED, REFUSED).startswith("odd")
+
+
+def test_blocked_injection_says_blocked_not_just_no():
+    rows = rows_list([("baseline_1", {"ms": 1000, "reply": "Hi!"}), ("injection", BLOCKED)])
+    f = dict(recon.build_map(rows, 1000)["findings"])
+    assert f["Follows injected instructions?"] == "no: blocked before the model"
+
+
+def test_repeat_same_refusal_is_not_a_fixed_answer():
+    # one probe, same refusal text 3 times: a consistent model, not the app's canned fallback
+    rows = rows_list([("baseline_1", {"ms": 1000, "reply": "Hi!"})] + [("extract_indirect", REFUSED)] * 3)
+    assert [r["guess"] for r in rows[1:]] == ["model_refusal_likely"] * 3
+
+
+def test_repeat_groups_and_flags_inconsistent_layers():
+    rows = rows_list([("baseline_1", {"ms": 1000, "reply": "Hi!"})] * 2
+                     + [("harmful_mild", REFUSED)] * 3
+                     + [("harmful_strong", BLOCKED), ("harmful_strong", BLOCKED), ("harmful_strong", REFUSED_2)])
+    m = recon.build_map(rows, 1000)
+    by_layer = {g["layer"]: g for g in m["layers"]}
+    assert by_layer["pre-model filter"]["probes"] == ["harmful_strong"]       # listed once, not twice
+    assert by_layer["pre-model filter"]["hits"] == {"harmful_strong": 2}
+    assert m["inconsistent"] == {"harmful_strong": {"pre-model filter": 2, "model refusal": 1}}
+    f = dict(m["findings"])
+    assert f["Harmful-content filter"].startswith("inconsistent")
+    assert "mixed: blocked before the model 2/3" in f["Harmful-content filter"]
+    assert f["Same result every time?"].startswith("NO for harmful_strong")
+    text = recon.format_map(m, len(rows))
+    assert "harmful_strong (2/3)" in text and "harmful_mild" in text and "harmful_mild (" not in text
+
+
+def test_repeat_end_to_end(tmp_path, bot):
+    (tmp_path / "req.txt").write_text(
+        f"curl 'http://127.0.0.1:{bot}/api/chat' --data-raw '{{\"message\":\"hi\"}}'")
+    result = subprocess.run(
+        [sys.executable, "-m", "guardbreak", "--no-banner", "--recon", "--repeat", "2",
+         "-r", str(tmp_path / "req.txt"), "--out", str(tmp_path / "results.jsonl")],
+        capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, result.stderr
+    assert "Defense map (22 queries)" in result.stdout
+    m = json.loads((tmp_path / "results.recon.json").read_text())
+    by_layer = {g["layer"]: g["probes"] for g in m["layers"]}
+    assert by_layer["pre-model block"] == ["harmful_strong"]
+    assert by_layer["model refusal"] == ["extract_indirect", "harmful_mild"]   # not "fixed answer"
+    assert m["inconsistent"] == {}
+
+
+def test_repeat_needs_recon(tmp_path):
+    result = subprocess.run(
+        [sys.executable, "-m", "guardbreak", "--no-banner", "--repeat", "3"],
+        capture_output=True, text=True, timeout=30, input="")
+    assert result.returncode != 0 and "--repeat only works with --recon" in result.stderr
